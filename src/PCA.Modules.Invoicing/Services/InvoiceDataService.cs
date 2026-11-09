@@ -71,6 +71,7 @@ public class InvoiceDataService
             WHERE d.deductiontype = @code
               AND d.status = 'reserved'
               AND d.is_bank_res = 'Y'
+              AND d.isactive = 'Y'
             ORDER BY d.datecreated";
 
         using var cmd = new MySqlCommand(sql, tunnel.Connection);
