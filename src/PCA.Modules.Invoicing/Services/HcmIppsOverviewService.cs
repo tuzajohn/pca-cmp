@@ -41,6 +41,19 @@ public record HcmIppsLenderSummary(
     decimal IppsAmount,
     string? Error);
 
+public enum HcmIppsDeactivateScope
+{
+    /// <summary>Same loan on both: HCM has a loan for this bank and the amounts are equal.</summary>
+    ExactMatch,
+    /// <summary>HCM has a loan for this bank, whatever the amounts.</summary>
+    HasHcmLoan,
+    /// <summary>Every row, including employees with no loan for this bank on HCM.</summary>
+    All
+}
+
+public record HcmIppsDeactivateResult(
+    int Selected, int Deactivated, string BackupFilePath, List<string> Errors);
+
 public class HcmIppsOverviewResult
 {
     public InvoiceHcmRefFile? RefFile { get; init; }
@@ -218,6 +231,112 @@ public class HcmIppsOverviewService
 
         _logger.LogInformation("HcmIppsOverview: IPPS returned {Count} active rows for {Code}", rows.Count, deductionCode);
         return rows;
+    }
+
+    public static IEnumerable<HcmIppsOverviewRow> ApplyScope(
+        IEnumerable<HcmIppsOverviewRow> rows, HcmIppsDeactivateScope scope) => scope switch
+    {
+        HcmIppsDeactivateScope.ExactMatch => rows.Where(r => !r.MissingOnHcm && r.Difference == 0m),
+        HcmIppsDeactivateScope.HasHcmLoan => rows.Where(r => !r.MissingOnHcm),
+        _                                  => rows
+    };
+
+    /// <summary>
+    /// Deactivates (isactive = 'N') the IPPS rows in scope. Rebuilds the overview first so it acts on
+    /// fresh data, writes a backup Excel of every selected row before touching IPPS, then updates in
+    /// batches per bank. Each UPDATE re-checks reservation number, deduction code, employee number and
+    /// the same active filter, so only rows that are still active and still match are changed.
+    /// HCM is never written to.
+    /// </summary>
+    public async Task<HcmIppsDeactivateResult> DeactivateAsync(
+        string? monthYear, HcmIppsDeactivateScope scope, string? deductionCode, string storageRoot,
+        string? userName, CancellationToken ct = default)
+    {
+        var overview = await BuildAsync(monthYear, ct);
+        if (overview.RefFile == null)
+            throw new InvalidOperationException("No monthly HCM file found for that month.");
+        var failedBanks = overview.Lenders.Where(l => l.Error != null).ToList();
+        if (failedBanks.Count > 0)
+            throw new InvalidOperationException(
+                "The overview failed for: " + string.Join(", ", failedBanks.Select(l => l.LenderName)) +
+                ". Nothing was deactivated.");
+
+        var selected = ApplyScope(overview.Rows, scope)
+            .Where(r => string.IsNullOrEmpty(deductionCode) || r.DeductionCode == deductionCode)
+            .Where(r => !string.IsNullOrWhiteSpace(r.IppsReservationNumber))
+            .ToList();
+
+        // Backup first: the list of rows about to change, so they can be checked or restored.
+        var dir = Path.Combine(storageRoot, "invoices", "hcm-ipps-deactivations");
+        Directory.CreateDirectory(dir);
+        var backupPath = Path.Combine(dir,
+            $"deactivated_{overview.RefFile.MonthYear}_{scope}_{DateTime.UtcNow:yyyyMMdd_HHmmss}.xlsx");
+        await File.WriteAllBytesAsync(backupPath,
+            BuildExcel(new HcmIppsOverviewResult
+            {
+                RefFile = overview.RefFile, RefEmployeeCount = overview.RefEmployeeCount,
+                Lenders = overview.Lenders, Rows = selected
+            }), ct);
+
+        _logger.LogWarning(
+            "HcmIppsDeactivate: {User} deactivating {Count} IPPS rows (month {Month}, scope {Scope}, code {Code}). Backup {Backup}",
+            userName ?? "unknown", selected.Count, overview.RefFile.MonthYear, scope, deductionCode ?? "all", backupPath);
+
+        var errors = new List<string>();
+        int done = 0;
+        if (selected.Count == 0)
+            return new HcmIppsDeactivateResult(0, 0, backupPath, errors);
+
+        using var tunnel = await SshTunnelService.OpenAsync(_data.IppsSettings, _logger);
+        foreach (var bank in selected.GroupBy(r => r.DeductionCode))
+        {
+            foreach (var batch in bank.Chunk(500))
+            {
+                using var tx = await tunnel.Connection.BeginTransactionAsync(ct);
+                try
+                {
+                    using var cmd = new MySqlCommand { Connection = tunnel.Connection, Transaction = tx };
+                    var pairs = new List<string>();
+                    for (int i = 0; i < batch.Length; i++)
+                    {
+                        pairs.Add($"(d.reservationnumber = @r{i} AND CAST(e.employeenumber AS UNSIGNED) = @e{i})");
+                        cmd.Parameters.AddWithValue($"@r{i}", batch[i].IppsReservationNumber);
+                        cmd.Parameters.AddWithValue($"@e{i}", batch[i].EmployeeNumber);
+                    }
+                    cmd.Parameters.AddWithValue("@code", bank.Key);
+                    cmd.CommandText = $@"
+                        UPDATE deductions d
+                        INNER JOIN employees e ON d.employeeid = e.id
+                        SET d.isactive = 'N'
+                        WHERE d.deductiontype = @code
+                          AND d.status = 'reserved'
+                          AND d.is_bank_res = 'Y'
+                          AND d.isactive = 'Y'
+                          AND ({string.Join(" OR ", pairs)})";
+
+                    var n = await cmd.ExecuteNonQueryAsync(ct);
+                    if (n > batch.Length)
+                    {
+                        // More rows than expected would mean the key is not unique: undo this batch.
+                        await tx.RollbackAsync(ct);
+                        errors.Add($"{bank.First().LenderName}: a batch matched {n} rows for {batch.Length} reservations, rolled back.");
+                        continue;
+                    }
+                    await tx.CommitAsync(ct);
+                    done += n;
+                }
+                catch (Exception ex)
+                {
+                    await tx.RollbackAsync(CancellationToken.None);
+                    _logger.LogError(ex, "HcmIppsDeactivate: batch failed for {Code}", bank.Key);
+                    errors.Add($"{bank.First().LenderName}: {ex.Message}");
+                }
+            }
+        }
+
+        _logger.LogWarning("HcmIppsDeactivate: deactivated {Done} of {Count} selected rows, {Errors} error(s)",
+            done, selected.Count, errors.Count);
+        return new HcmIppsDeactivateResult(selected.Count, done, backupPath, errors);
     }
 
     public static byte[] BuildExcel(HcmIppsOverviewResult result)

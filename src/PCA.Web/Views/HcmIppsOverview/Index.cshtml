@@ -17,6 +17,14 @@
     </div>
 </div>
 
+@if (TempData["BackupFile"] is string backupFile)
+{
+    <div class="alert alert-secondary small">
+        Backup of the deactivated rows:
+        <a asp-action="DownloadBackup" asp-route-file="@backupFile">@backupFile</a>
+    </div>
+}
+
 <div class="form-section">
     <div class="form-section-header"><i class="bi bi-file-earmark-spreadsheet"></i> Monthly HCM file</div>
     <div class="form-section-body">
@@ -141,6 +149,51 @@
                 }
                 </tbody>
             </table>
+        </div>
+    </div>
+
+    var exactCount = Model.Rows.Count(r => !r.MissingOnHcm && r.Difference == 0m);
+    var hcmCount   = Model.Rows.Count(r => !r.MissingOnHcm);
+
+    <div class="form-section mt-3" style="border:1px solid var(--bs-danger-border-subtle);">
+        <div class="form-section-header text-danger"><i class="bi bi-slash-circle"></i> Deactivate on IPPS</div>
+        <div class="form-section-body">
+            <p class="small mb-2">
+                Sets <code>isactive = 'N'</code> on the selected IPPS rows only. HCM is not touched. The overview is rebuilt
+                first, a backup Excel of the selected rows is saved before any change, and each row is matched by
+                reservation number, employee number and bank.
+            </p>
+            <form asp-action="Deactivate" method="post" class="row g-2 align-items-end"
+                  onsubmit="return confirm('Deactivate the selected IPPS loans? This changes IPPS.');">
+                <input type="hidden" name="month" value="@Model.RefFile.MonthYear" />
+                <div class="col-auto">
+                    <label class="form-label small mb-1">Which rows</label>
+                    <select name="scope" class="form-select form-select-sm">
+                        <option value="ExactMatch" selected>Same amount on HCM (@exactCount.ToString("N0"))</option>
+                        <option value="HasHcmLoan">Has a loan on HCM, any amount (@hcmCount.ToString("N0"))</option>
+                        <option value="All">All, including no loan on HCM (@totalRows.ToString("N0"))</option>
+                    </select>
+                </div>
+                <div class="col-auto">
+                    <label class="form-label small mb-1">Bank</label>
+                    <select name="deductionCode" class="form-select form-select-sm">
+                        <option value="">All banks</option>
+                        @foreach (var l in Model.Lenders.Where(l => l.Error == null && l.StillActiveOnIpps > 0))
+                        {
+                            <option value="@l.DeductionCode">@l.LenderName</option>
+                        }
+                    </select>
+                </div>
+                <div class="col-auto">
+                    <label class="form-label small mb-1">Type DEACTIVATE to confirm</label>
+                    <input type="text" name="confirmText" class="form-control form-control-sm" autocomplete="off" required />
+                </div>
+                <div class="col-auto">
+                    <button type="submit" class="btn btn-danger btn-sm">
+                        <i class="bi bi-slash-circle me-1"></i> Deactivate
+                    </button>
+                </div>
+            </form>
         </div>
     </div>
 

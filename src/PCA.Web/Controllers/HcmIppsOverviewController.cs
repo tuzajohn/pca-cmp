@@ -130,4 +130,54 @@ public class HcmIppsOverviewController : Controller
         TempData["Success"] = $"HCM file uploaded for {monthYear} and attached to {schedules.Count} split-sheets schedule(s).";
         return RedirectToAction(nameof(Index), new { month = monthYear });
     }
+
+    /// <summary>
+    /// Deactivates IPPS rows in the chosen scope (isactive = 'N'). Only IPPS is changed, never HCM.
+    /// A backup Excel of the selected rows is written before any update.
+    /// </summary>
+    [HttpPost, ValidateAntiForgeryToken]
+    public async Task<IActionResult> Deactivate(string? month, HcmIppsDeactivateScope scope,
+        string? deductionCode, string? confirmText, CancellationToken ct = default)
+    {
+        if (!string.Equals(confirmText?.Trim(), "DEACTIVATE", StringComparison.Ordinal))
+        {
+            TempData["Error"] = "Type DEACTIVATE to confirm. Nothing was changed.";
+            return RedirectToAction(nameof(Index), new { month });
+        }
+
+        try
+        {
+            var user = await _users.GetUserAsync(User);
+            var result = await _svc.DeactivateAsync(month, scope, deductionCode, _storageRoot,
+                user?.UserName, ct);
+
+            var msg = $"Deactivated {result.Deactivated:N0} of {result.Selected:N0} selected IPPS rows ({scope}). " +
+                      $"Backup saved as {Path.GetFileName(result.BackupFilePath)}.";
+            if (result.Errors.Count > 0)
+            {
+                TempData["Error"] = msg + " Errors: " + string.Join(" | ", result.Errors);
+            }
+            else
+            {
+                TempData["Success"] = msg;
+            }
+            TempData["BackupFile"] = Path.GetFileName(result.BackupFilePath);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "HCM vs IPPS deactivation failed");
+            TempData["Error"] = $"Deactivation failed: {ex.Message}";
+        }
+
+        return RedirectToAction(nameof(Index), new { month });
+    }
+
+    public IActionResult DownloadBackup(string file)
+    {
+        var name = Path.GetFileName(file ?? "");
+        var path = Path.Combine(_storageRoot, "invoices", "hcm-ipps-deactivations", name);
+        if (string.IsNullOrEmpty(name) || !System.IO.File.Exists(path)) return NotFound();
+        return PhysicalFile(path,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", name);
+    }
 }
