@@ -1,0 +1,248 @@
+@model PCA.Modules.Invoicing.Services.HcmIppsOverviewResult?
+@using PCA.Modules.Invoicing.Models
+@{
+    ViewData["Title"] = "HCM vs IPPS";
+    var months  = ViewBag.Months as List<string> ?? new List<string>();
+    var refFile = ViewBag.RefFile as InvoiceHcmRefFile;
+    var month   = ViewBag.Month as string;
+    var selectedMonth = month ?? refFile?.MonthYear;
+}
+
+<div class="page-header">
+    <div>
+        <h1 class="page-header-title">HCM vs IPPS: still active on IPPS</h1>
+        <p class="page-header-sub mb-0">
+            Employees in the monthly HCM file who still have active bank loans on IPPS. Read-only: nothing is changed on IPPS or HCM.
+        </p>
+    </div>
+</div>
+
+@if (TempData["BackupFile"] is string backupFile)
+{
+    <div class="alert alert-secondary small">
+        Backup of the deactivated rows:
+        <a asp-action="DownloadBackup" asp-route-file="@backupFile">@backupFile</a>
+    </div>
+}
+
+<div class="form-section">
+    <div class="form-section-header"><i class="bi bi-file-earmark-spreadsheet"></i> Monthly HCM file</div>
+    <div class="form-section-body">
+        <form asp-action="Upload" method="post" enctype="multipart/form-data" class="row g-2 align-items-end mb-3">
+            <div class="col-auto">
+                <label class="form-label small mb-1">Month</label>
+                <input type="month" name="monthYear" class="form-control form-control-sm"
+                       value="@(selectedMonth ?? DateTime.UtcNow.ToString("yyyy-MM"))" required />
+            </div>
+            <div class="col-auto">
+                <label class="form-label small mb-1">HCM file (.xlsx, IPPS numbers in column A)</label>
+                <input type="file" name="refFile" accept=".xlsx" class="form-control form-control-sm" required />
+            </div>
+            <div class="col-auto">
+                <button type="submit" class="btn btn-outline-primary btn-sm">
+                    <i class="bi bi-upload me-1"></i> Upload
+                </button>
+            </div>
+            <div class="col-12 text-muted small">
+                The file is attached to every invoice schedule with split sheets for that month, replacing any file they had, so the same file is used everywhere.
+            </div>
+        </form>
+
+        @if (!months.Any())
+        {
+            <div class="text-muted small">
+                No monthly HCM file has been uploaded yet.
+            </div>
+        }
+        else
+        {
+            <form method="get" asp-action="Index" class="row g-2 align-items-end">
+                <div class="col-auto">
+                    <label class="form-label small mb-1">Month</label>
+                    <select name="month" class="form-select form-select-sm">
+                        @foreach (var m in months)
+                        {
+                            <option value="@m" selected="@(m == selectedMonth)">@m</option>
+                        }
+                    </select>
+                </div>
+                <input type="hidden" name="run" value="true" />
+                <div class="col-auto">
+                    <button type="submit" class="btn btn-primary btn-sm">
+                        <i class="bi bi-search me-1"></i> Generate overview
+                    </button>
+                </div>
+                @if (Model?.RefFile != null)
+                {
+                    <div class="col-auto">
+                        <a asp-action="Download" asp-route-month="@Model.RefFile.MonthYear" class="btn btn-outline-success btn-sm">
+                            <i class="bi bi-download me-1"></i> Download Excel
+                        </a>
+                    </div>
+                }
+            </form>
+            @if (refFile != null)
+            {
+                <div class="text-muted small mt-2">
+                    Using <strong>@refFile.OriginalFileName</strong> (@refFile.MonthYear), uploaded @refFile.UploadedAt.ToString("dd MMM yyyy HH:mm") UTC
+                    @if (refFile.Schedule != null) { <span>on schedule @refFile.Schedule.Name</span> }.
+                    Generating queries both databases for every active lender, so it can take a few minutes.
+                </div>
+            }
+        }
+    </div>
+</div>
+
+@if (Model != null && Model.RefFile != null)
+{
+    var totalRows = Model.Rows.Count;
+    var totalEmp  = Model.Rows.Select(r => r.EmployeeNumber).Distinct().Count();
+    var missing   = Model.Rows.Count(r => r.MissingOnHcm);
+
+    <div class="row g-3 mt-1">
+        <div class="col-md-3"><div class="card"><div class="card-body">
+            <div class="text-muted small">Employees in HCM file</div><div class="fs-4 fw-semibold">@Model.RefEmployeeCount.ToString("N0")</div>
+        </div></div></div>
+        <div class="col-md-3"><div class="card"><div class="card-body">
+            <div class="text-muted small">Still active on IPPS (employees)</div><div class="fs-4 fw-semibold">@totalEmp.ToString("N0")</div>
+        </div></div></div>
+        <div class="col-md-3"><div class="card"><div class="card-body">
+            <div class="text-muted small">Active IPPS loan rows</div><div class="fs-4 fw-semibold">@totalRows.ToString("N0")</div>
+        </div></div></div>
+        <div class="col-md-3"><div class="card"><div class="card-body">
+            <div class="text-muted small">No matching loan on HCM</div><div class="fs-4 fw-semibold">@missing.ToString("N0")</div>
+        </div></div></div>
+    </div>
+
+    <div class="form-section mt-3">
+        <div class="form-section-header"><i class="bi bi-bank"></i> Per bank</div>
+        <div class="form-section-body p-0">
+            <table class="table table-sm mb-0" style="font-size:12px;">
+                <thead style="background:var(--bs-tertiary-bg);">
+                    <tr>
+                        <th>Bank</th><th>DedCode</th>
+                        <th class="text-end">IPPS active</th><th class="text-end">HCM active</th>
+                        <th class="text-end">Still active on IPPS</th><th class="text-end">Employees</th>
+                        <th class="text-end">No loan on HCM</th><th class="text-end">IPPS amount</th>
+                    </tr>
+                </thead>
+                <tbody>
+                @foreach (var l in Model.Lenders)
+                {
+                    <tr>
+                        <td>@l.LenderName <span class="text-muted">@l.CompanyType</span></td>
+                        <td>@l.DeductionCode</td>
+                        @if (l.Error != null)
+                        {
+                            <td colspan="6" class="text-danger">Failed: @l.Error</td>
+                        }
+                        else
+                        {
+                            <td class="text-end">@l.IppsActiveRows.ToString("N0")</td>
+                            <td class="text-end">@l.HcmActiveRows.ToString("N0")</td>
+                            <td class="text-end fw-semibold">@l.StillActiveOnIpps.ToString("N0")</td>
+                            <td class="text-end">@l.EmployeesStillActiveOnIpps.ToString("N0")</td>
+                            <td class="text-end">@l.MissingOnHcm.ToString("N0")</td>
+                            <td class="text-end">@l.IppsAmount.ToString("N2")</td>
+                        }
+                    </tr>
+                }
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    var exactCount = Model.Rows.Count(r => !r.MissingOnHcm && r.Difference == 0m);
+    var hcmCount   = Model.Rows.Count(r => !r.MissingOnHcm);
+
+    <div class="form-section mt-3" style="border:1px solid var(--bs-danger-border-subtle);">
+        <div class="form-section-header text-danger"><i class="bi bi-slash-circle"></i> Deactivate on IPPS</div>
+        <div class="form-section-body">
+            <p class="small mb-2">
+                Sets <code>isactive = 'N'</code> on the selected IPPS rows only. HCM is not touched. The overview is rebuilt
+                first, a backup Excel of the selected rows is saved before any change, and each row is matched by
+                reservation number, employee number and bank.
+            </p>
+            <form asp-action="Deactivate" method="post" class="row g-2 align-items-end"
+                  onsubmit="return confirm('Deactivate the selected IPPS loans? This changes IPPS.');">
+                <input type="hidden" name="month" value="@Model.RefFile.MonthYear" />
+                <div class="col-auto">
+                    <label class="form-label small mb-1">Which rows</label>
+                    <select name="scope" class="form-select form-select-sm">
+                        <option value="ExactMatch" selected>Same amount on HCM (@exactCount.ToString("N0"))</option>
+                        <option value="HasHcmLoan">Has a loan on HCM, any amount (@hcmCount.ToString("N0"))</option>
+                        <option value="All">All, including no loan on HCM (@totalRows.ToString("N0"))</option>
+                    </select>
+                </div>
+                <div class="col-auto">
+                    <label class="form-label small mb-1">Bank</label>
+                    <select name="deductionCode" class="form-select form-select-sm">
+                        <option value="">All banks</option>
+                        @foreach (var l in Model.Lenders.Where(l => l.Error == null && l.StillActiveOnIpps > 0))
+                        {
+                            <option value="@l.DeductionCode">@l.LenderName</option>
+                        }
+                    </select>
+                </div>
+                <div class="col-auto">
+                    <label class="form-label small mb-1">Type DEACTIVATE to confirm</label>
+                    <input type="text" name="confirmText" class="form-control form-control-sm" autocomplete="off" required />
+                </div>
+                <div class="col-auto">
+                    <button type="submit" class="btn btn-danger btn-sm">
+                        <i class="bi bi-slash-circle me-1"></i> Deactivate
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <div class="form-section mt-3">
+        <div class="form-section-header"><i class="bi bi-list-ul"></i> Still active on IPPS (@totalRows.ToString("N0") rows)</div>
+        <div class="form-section-body p-0" style="max-height:600px;overflow:auto;">
+            @if (totalRows == 0)
+            {
+                <div class="text-muted small p-3">Nobody in the HCM file has an active bank loan on IPPS.</div>
+            }
+            else
+            {
+                <table class="table table-sm mb-0" style="font-size:12px;">
+                    <thead style="background:var(--bs-tertiary-bg);position:sticky;top:0;">
+                        <tr>
+                            <th>IPPS</th><th>Bank</th><th>Reservation No</th><th>IPPS RefCode</th>
+                            <th class="text-end">IPPS amount</th><th class="text-end">HCM amount</th>
+                            <th class="text-end">Difference</th><th>IPPS created</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                    @foreach (var r in Model.Rows)
+                    {
+                        <tr>
+                            <td>@r.EmployeeNumber</td>
+                            <td>@r.LenderName</td>
+                            <td>@r.IppsReservationNumber</td>
+                            <td>@r.IppsReferenceCode</td>
+                            <td class="text-end">@r.IppsAmount.ToString("N2")</td>
+                            <td class="text-end">
+                                @if (r.MissingOnHcm)
+                                {
+                                    <span class="badge bg-warning text-dark">No loan on HCM</span>
+                                }
+                                else
+                                {
+                                    @(r.HcmAmount!.Value.ToString("N2"))
+                                    @if (r.HcmRowCount > 1) { <span class="text-muted">(@r.HcmRowCount rows)</span> }
+                                }
+                            </td>
+                            <td class="text-end @(r.Difference is decimal d && d != 0 ? "text-danger" : "")">
+                                @(r.Difference?.ToString("N2") ?? "")
+                            </td>
+                            <td>@r.IppsDateCreated.ToString("dd MMM yyyy")</td>
+                        </tr>
+                    }
+                    </tbody>
+                </table>
+            }
+        </div>
+    </div>
+}

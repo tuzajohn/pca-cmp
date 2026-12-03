@@ -172,6 +172,12 @@
                         <i class="bi bi-envelope-at"></i>
                         <span>Recipients</span>
                     </a>
+
+                    <a asp-controller="HcmIppsOverview" asp-action="Index"
+                       class="sidebar-link @ActiveIf("HcmIppsOverview")">
+                        <i class="bi bi-arrow-left-right"></i>
+                        <span>HCM vs IPPS</span>
+                    </a>
                 }
 
                 @if (canCrb)

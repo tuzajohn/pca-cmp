@@ -209,7 +209,8 @@ public class InvoiceDataService
         return (ippsSheet, hcmSheet);
     }
 
-    private static HashSet<long> ReadHcmRefNumbers(string filePath)
+    // Public so the HCM vs IPPS overview can read the same monthly HCM ref file. Logic unchanged.
+    public static HashSet<long> ReadHcmRefNumbers(string filePath)
     {
         ExcelPackage.LicenseContext = LicenseContext.NonCommercial;
         var result = new HashSet<long>();
