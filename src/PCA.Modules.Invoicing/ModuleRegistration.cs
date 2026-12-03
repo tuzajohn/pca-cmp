@@ -31,6 +31,7 @@ public class ModuleRegistration
             sp.GetRequiredService<ILogger<CrbReportService>>()));
 
         services.AddScoped<HcmMappingService>();
+        services.AddScoped<HcmIppsOverviewService>();
 
         services.AddScoped(sp => new HcmReportService(
             hcm,
