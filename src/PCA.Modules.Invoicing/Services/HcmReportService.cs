@@ -485,7 +485,7 @@ public class HcmReportService
                 FROM deductions d
                 INNER JOIN employees e ON d.employeeid = e.id
                 WHERE LPAD(e.employeenumber, 15, '0') IN ({inClause})
-                  AND {DeductionSql.TakenUp}   -- reservations are not deductions yet
+                  AND {DeductionSql.CountsInDed}
                 GROUP BY LPAD(e.employeenumber, 15, '0')";
 
             using var reader = await cmd.ExecuteReaderAsync(ct);

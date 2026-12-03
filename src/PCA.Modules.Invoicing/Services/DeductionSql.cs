@@ -10,12 +10,18 @@ public static class DeductionSql
     public const string Amount =
         "CASE WHEN d.rep_amount > d.installmentamount THEN d.rep_amount ELSE d.installmentamount END";
 
-    /// <summary>
-    /// A deduction actually being taken from pay. DED sums only these: reservations
-    /// are not deductions yet and have their own STANBIC / OTHER_RES columns.
-    /// </summary>
+    /// <summary>A deduction actually being taken from pay.</summary>
     public const string TakenUp =
         "(d.status = 'takenup' AND d.isactive = 'Y')";
+
+    /// <summary>
+    /// What DED sums: taken-up deductions, plus active reservations whose replacement
+    /// is pending approval. New reservations (rep_status 0 / empty / NULL) and bank
+    /// reservations are not deductions yet; they show in STANBIC / OTHER_RES instead.
+    /// </summary>
+    public const string CountsInDed =
+        "((d.status = 'takenup' AND d.isactive = 'Y')" +
+        " OR (d.status = 'reserved' AND d.rep_status = 'Pending_approval' AND d.isactive = 'Y'))";
 
     /// <summary>A live reservation: pending approval, no rep status yet, or a bank reservation.</summary>
     public const string Reserved = @"(

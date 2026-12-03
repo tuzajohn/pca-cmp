@@ -284,8 +284,8 @@ public class CrbReportService
             var (inClause, cmd) = BuildInClause(batch, conn);
             cmd.CommandText = $@"
                 SELECT d.employeeid,
-                       -- DED: taken-up deductions only; reservations are not deductions yet
-                       SUM(CASE WHEN {DeductionSql.TakenUp}
+                       -- DED: taken-up deductions and pending-approval replacements only
+                       SUM(CASE WHEN {DeductionSql.CountsInDed}
                                 THEN {DeductionSql.Amount}
                                 ELSE 0 END) AS ded,
                        SUM(CASE WHEN d.deductiontype = '265'

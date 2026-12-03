@@ -21,18 +21,18 @@ public class DeductionSqlTests : IDisposable
         Insert(1, "takenup",  "Y",  null,               null, 100,  50);   // counts 100
         Insert(2, "takenup",  "Y",  null,               null,  20,  30);   // counts 30
         Insert(3, "takenup",  "N",  null,               null, 999, 999);   // inactive
-        Insert(4, "reserved", "Y",  "Pending_approval", null,  40,  40);   // reservation
+        Insert(4, "reserved", "Y",  "Pending_approval", null,  40,  40);   // pending replacement: counts 40
         Insert(5, "reserved", null, "0",                null,  60,  60);   // reservation
         Insert(6, "reserved", null, "Approved",         "Y",   70,  70);   // bank reservation
         Insert(7, "reserved", "N",  "Pending_approval", "Y",  888, 888);   // inactive
     }
 
     [Fact]
-    public void Ded_counts_taken_up_deductions_only_not_reservations()
+    public void Ded_counts_taken_up_and_pending_approval_but_not_new_or_bank_reservations()
     {
-        var ded = Sum($"{DeductionSql.NotInactive} AND {DeductionSql.TakenUp}");
+        var ded = Sum($"{DeductionSql.NotInactive} AND {DeductionSql.CountsInDed}");
 
-        Assert.Equal(130m, ded);
+        Assert.Equal(170m, ded);
     }
 
     [Fact]
@@ -44,17 +44,17 @@ public class DeductionSqlTests : IDisposable
     }
 
     [Fact]
-    public void Ded_column_in_combined_query_excludes_reservations()
+    public void Ded_column_in_combined_query_excludes_new_and_bank_reservations()
     {
         // Same shape as the IPPS report's query: rows are fetched for both statuses
         // (so the reservation columns can be filled) but DED sums taken-up only.
         var ded = Scalar($@"
-            SELECT SUM(CASE WHEN {DeductionSql.TakenUp} THEN {DeductionSql.Amount} ELSE 0 END)
+            SELECT SUM(CASE WHEN {DeductionSql.CountsInDed} THEN {DeductionSql.Amount} ELSE 0 END)
             FROM deductions d
             WHERE {DeductionSql.NotInactive}
               AND ({DeductionSql.TakenUp} OR {DeductionSql.Reserved})");
 
-        Assert.Equal(130m, ded);
+        Assert.Equal(170m, ded);
     }
 
     [Fact]
@@ -62,12 +62,12 @@ public class DeductionSqlTests : IDisposable
     {
         // Real case: the export showed DEDS 290,246.40 (reservation + active take-up).
         Exec("DELETE FROM deductions");
-        Insert(1, "reserved",  "Y", null, null, 0, 240246.4m);   // the Stanbic reservation being assessed
+        Insert(1, "reserved",  "Y", "0",  "Y",  0, 240246.4m);   // new Stanbic bank reservation, rep_status 0
         Insert(2, "cancelled", "Y", null, null, 0, 7816m);
         Insert(3, "takenup",   "N", null, null, 0, 209529.95m);  // inactive
         Insert(4, "takenup",   "Y", null, null, 0, 50000m);
 
-        Assert.Equal(50000m, Sum($"{DeductionSql.NotInactive} AND {DeductionSql.TakenUp}"));
+        Assert.Equal(50000m, Sum($"{DeductionSql.NotInactive} AND {DeductionSql.CountsInDed}"));
         Assert.Equal(240246.4m, Sum($"{DeductionSql.NotInactive} AND {DeductionSql.Reserved}"));
     }
 
