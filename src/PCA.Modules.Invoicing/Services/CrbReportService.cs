@@ -284,30 +284,22 @@ public class CrbReportService
             var (inClause, cmd) = BuildInClause(batch, conn);
             cmd.CommandText = $@"
                 SELECT d.employeeid,
-                       SUM(CASE WHEN d.rep_amount > d.installmentamount
-                                THEN d.rep_amount
-                                ELSE d.installmentamount END) AS ded,
+                       -- DED: taken-up deductions only; reservations are not deductions yet
+                       SUM(CASE WHEN {DeductionSql.TakenUp}
+                                THEN {DeductionSql.Amount}
+                                ELSE 0 END) AS ded,
                        SUM(CASE WHEN d.deductiontype = '265'
-                                THEN CASE WHEN d.rep_amount > d.installmentamount
-                                          THEN d.rep_amount
-                                          ELSE d.installmentamount END
+                                THEN {DeductionSql.Amount}
                                 ELSE 0 END) AS stanbic,
                        SUM(CASE WHEN d.status = 'reserved'
                                  AND d.deductiontype <> '265'
                                  AND d.datecreated >= DATE_SUB(CURDATE(), INTERVAL 2 MONTH)
-                                THEN CASE WHEN d.rep_amount > d.installmentamount
-                                          THEN d.rep_amount
-                                          ELSE d.installmentamount END
+                                THEN {DeductionSql.Amount}
                                 ELSE 0 END) AS other_res
                 FROM deductions d
                 WHERE d.employeeid IN ({inClause})
-                  AND COALESCE(d.isactive, '') <> 'N'   -- inactive deductions never count, whatever their status
-                  AND (
-                      (d.status = 'takenup'  AND d.isactive = 'Y')
-                      OR (d.status = 'reserved' AND d.rep_status = 'Pending_approval' AND d.isactive = 'Y')
-                      OR (d.status = 'reserved' AND (d.rep_status = '0' OR d.rep_status IS NULL OR d.rep_status = ''))
-                      OR (d.status = 'reserved' AND d.is_bank_res = 'Y')
-                  )
+                  AND {DeductionSql.NotInactive}
+                  AND ({DeductionSql.TakenUp} OR {DeductionSql.Reserved})
                 GROUP BY d.employeeid";
 
             using var reader = await cmd.ExecuteReaderAsync(ct);

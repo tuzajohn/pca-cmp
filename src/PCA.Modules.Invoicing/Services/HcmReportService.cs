@@ -481,18 +481,11 @@ public class HcmReportService
             var (inClause, cmd) = BuildInClause(batch, conn);
             cmd.CommandText = $@"
                 SELECT LPAD(e.employeenumber, 15, '0') AS empkey,
-                       SUM(CASE WHEN d.rep_amount > d.installmentamount
-                                THEN d.rep_amount ELSE d.installmentamount END) AS ded
+                       SUM({DeductionSql.Amount}) AS ded
                 FROM deductions d
                 INNER JOIN employees e ON d.employeeid = e.id
                 WHERE LPAD(e.employeenumber, 15, '0') IN ({inClause})
-                  AND COALESCE(d.isactive, '') <> 'N'   -- inactive deductions never count, whatever their status
-                  AND (
-                      (d.status = 'takenup'  AND d.isactive = 'Y')
-                      OR (d.status = 'reserved' AND d.rep_status = 'Pending_approval' AND d.isactive = 'Y')
-                      OR (d.status = 'reserved' AND (d.rep_status = '0' OR d.rep_status IS NULL OR d.rep_status = ''))
-                      OR (d.status = 'reserved' AND d.is_bank_res = 'Y')
-                  )
+                  AND {DeductionSql.TakenUp}   -- reservations are not deductions yet
                 GROUP BY LPAD(e.employeenumber, 15, '0')";
 
             using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -515,18 +508,13 @@ public class HcmReportService
             var (inClause, cmd) = BuildInClause(batch, conn);
             cmd.CommandText = $@"
                 SELECT LPAD(e.employeenumber, 15, '0') AS empkey,
-                       SUM(CASE WHEN d.rep_amount > d.installmentamount
-                                THEN d.rep_amount ELSE d.installmentamount END) AS stanbic
+                       SUM({DeductionSql.Amount}) AS stanbic
                 FROM deductions d
                 INNER JOIN employees e ON d.employeeid = e.id
                 WHERE LPAD(e.employeenumber, 15, '0') IN ({inClause})
                   AND d.deductiontype = '265'
-                  AND COALESCE(d.isactive, '') <> 'N'   -- inactive deductions never count, whatever their status
-                  AND (
-                      (d.status = 'reserved' AND d.rep_status = 'Pending_approval' AND d.isactive = 'Y')
-                      OR (d.status = 'reserved' AND (d.rep_status = '0' OR d.rep_status IS NULL OR d.rep_status = ''))
-                      OR (d.status = 'reserved' AND d.is_bank_res = 'Y')
-                  )
+                  AND {DeductionSql.NotInactive}
+                  AND {DeductionSql.Reserved}
                 GROUP BY LPAD(e.employeenumber, 15, '0')";
 
             using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -549,19 +537,14 @@ public class HcmReportService
             var (inClause, cmd) = BuildInClause(batch, conn);
             cmd.CommandText = $@"
                 SELECT LPAD(e.employeenumber, 15, '0') AS empkey,
-                       SUM(CASE WHEN d.rep_amount > d.installmentamount
-                                THEN d.rep_amount ELSE d.installmentamount END) AS other_res
+                       SUM({DeductionSql.Amount}) AS other_res
                 FROM deductions d
                 INNER JOIN employees e ON d.employeeid = e.id
                 WHERE LPAD(e.employeenumber, 15, '0') IN ({inClause})
                   AND d.deductiontype <> '265'
                   AND d.datecreated >= DATE_SUB(CURDATE(), INTERVAL 2 MONTH)
-                  AND COALESCE(d.isactive, '') <> 'N'   -- inactive deductions never count, whatever their status
-                  AND (
-                      (d.status = 'reserved' AND d.rep_status = 'Pending_approval' AND d.isactive = 'Y')
-                      OR (d.status = 'reserved' AND (d.rep_status = '0' OR d.rep_status IS NULL OR d.rep_status = ''))
-                      OR (d.status = 'reserved' AND d.is_bank_res = 'Y')
-                  )
+                  AND {DeductionSql.NotInactive}
+                  AND {DeductionSql.Reserved}
                 GROUP BY LPAD(e.employeenumber, 15, '0')";
 
             using var reader = await cmd.ExecuteReaderAsync(ct);
