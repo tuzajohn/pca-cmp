@@ -57,6 +57,20 @@ public class DeductionSqlTests : IDisposable
         Assert.Equal(130m, ded);
     }
 
+    [Fact]
+    public void Employee_989674_ded_is_only_the_active_taken_up_loan()
+    {
+        // Real case: the export showed DEDS 290,246.40 (reservation + active take-up).
+        Exec("DELETE FROM deductions");
+        Insert(1, "reserved",  "Y", null, null, 0, 240246.4m);   // the Stanbic reservation being assessed
+        Insert(2, "cancelled", "Y", null, null, 0, 7816m);
+        Insert(3, "takenup",   "N", null, null, 0, 209529.95m);  // inactive
+        Insert(4, "takenup",   "Y", null, null, 0, 50000m);
+
+        Assert.Equal(50000m, Sum($"{DeductionSql.NotInactive} AND {DeductionSql.TakenUp}"));
+        Assert.Equal(240246.4m, Sum($"{DeductionSql.NotInactive} AND {DeductionSql.Reserved}"));
+    }
+
     private decimal Sum(string where) =>
         Scalar($"SELECT SUM({DeductionSql.Amount}) FROM deductions d WHERE {where}");
 
