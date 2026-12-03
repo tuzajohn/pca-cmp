@@ -20,10 +20,30 @@
 <div class="form-section">
     <div class="form-section-header"><i class="bi bi-file-earmark-spreadsheet"></i> Monthly HCM file</div>
     <div class="form-section-body">
+        <form asp-action="Upload" method="post" enctype="multipart/form-data" class="row g-2 align-items-end mb-3">
+            <div class="col-auto">
+                <label class="form-label small mb-1">Month</label>
+                <input type="month" name="monthYear" class="form-control form-control-sm"
+                       value="@(selectedMonth ?? DateTime.UtcNow.ToString("yyyy-MM"))" required />
+            </div>
+            <div class="col-auto">
+                <label class="form-label small mb-1">HCM file (.xlsx, IPPS numbers in column A)</label>
+                <input type="file" name="refFile" accept=".xlsx" class="form-control form-control-sm" required />
+            </div>
+            <div class="col-auto">
+                <button type="submit" class="btn btn-outline-primary btn-sm">
+                    <i class="bi bi-upload me-1"></i> Upload
+                </button>
+            </div>
+            <div class="col-12 text-muted small">
+                The file is attached to every invoice schedule with split sheets for that month, replacing any file they had, so the same file is used everywhere.
+            </div>
+        </form>
+
         @if (!months.Any())
         {
             <div class="text-muted small">
-                No monthly HCM file has been uploaded yet. Upload it on an invoice schedule's details page (split sheets).
+                No monthly HCM file has been uploaded yet.
             </div>
         }
         else
