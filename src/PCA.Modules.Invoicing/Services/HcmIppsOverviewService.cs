@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using MySqlConnector;
 using OfficeOpenXml;
 using OfficeOpenXml.Style;
 using PCA.Modules.Invoicing.Models;
@@ -16,6 +17,7 @@ public record HcmIppsOverviewRow(
     string LenderName,
     string CompanyType,
     string DeductionCode,
+    string IppsReservationNumber,
     string IppsReferenceCode,
     decimal IppsAmount,
     DateTime IppsDateCreated,
@@ -117,7 +119,7 @@ public class HcmIppsOverviewService
 
             try
             {
-                var ippsRows = await _data.FetchDeductionsFromSourceAsync(_data.IppsSettings, code, "IPPS", ct);
+                var ippsRows = await FetchIppsActiveWithReservationAsync(code, ct);
                 var hcmRows  = await _data.FetchDeductionsFromSourceAsync(_data.HcmSettings,  code, "HCM",  ct);
 
                 var hcmByEmp = hcmRows
@@ -125,13 +127,14 @@ public class HcmIppsOverviewService
                     .ToDictionary(g => g.Key, g => (Count: g.Count(), Amount: g.Sum(r => r.InstallmentAmount)));
 
                 var matched = ippsRows
-                    .Where(r => refNumbers.Contains(r.EmployeeNumber))
-                    .Select(r =>
+                    .Where(x => refNumbers.Contains(x.Row.EmployeeNumber))
+                    .Select(x =>
                     {
+                        var r = x.Row;
                         var hasHcm = hcmByEmp.TryGetValue(r.EmployeeNumber, out var h);
                         return new HcmIppsOverviewRow(
                             r.EmployeeNumber, lenderName, companyType, code,
-                            r.ReferenceCode, r.InstallmentAmount, r.DateCreated,
+                            x.ReservationNumber, r.ReferenceCode, r.InstallmentAmount, r.DateCreated,
                             hasHcm ? h.Count : 0,
                             hasHcm ? h.Amount : null);
                     })
@@ -165,6 +168,58 @@ public class HcmIppsOverviewService
         };
     }
 
+    /// <summary>
+    /// Active IPPS bank-loan rows for one deduction code, with the reservation number.
+    /// Same filter as InvoiceDataService.FetchDeductionsFromSourceAsync (kept in step on purpose);
+    /// it is a separate query so the invoice query and DeductionRow stay unchanged.
+    /// </summary>
+    private async Task<List<(DeductionRow Row, string ReservationNumber)>> FetchIppsActiveWithReservationAsync(
+        string deductionCode, CancellationToken ct)
+    {
+        using var tunnel = await SshTunnelService.OpenAsync(_data.IppsSettings, _logger);
+        const string sql = @"
+            SELECT e.employeenumber,
+                   d.referencecode,
+                   d.deductiontype,
+                   d.installmentamount,
+                   d.datecreated,
+                   d.reservationnumber
+            FROM deductions d
+            INNER JOIN employees e ON d.employeeid = e.id
+            WHERE d.deductiontype = @code
+              AND d.status = 'reserved'
+              AND d.is_bank_res = 'Y'
+              AND d.isactive = 'Y'
+            ORDER BY d.datecreated";
+
+        using var cmd = new MySqlCommand(sql, tunnel.Connection);
+        cmd.Parameters.AddWithValue("@code", deductionCode);
+
+        var rows = new List<(DeductionRow, string)>();
+        using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var empRaw  = reader.IsDBNull(0) ? "" : reader.GetValue(0).ToString() ?? "";
+            var refCode = reader.IsDBNull(1) ? "" : reader.GetValue(1).ToString() ?? "";
+            var dedType = reader.IsDBNull(2) ? "" : reader.GetValue(2).ToString() ?? "";
+            var amount  = reader.IsDBNull(3) ? 0m
+                : decimal.TryParse(reader.GetValue(3).ToString(), System.Globalization.NumberStyles.Any,
+                    System.Globalization.CultureInfo.InvariantCulture, out var a) ? a : 0m;
+            var created = reader.IsDBNull(4) ? DateTime.MinValue : reader.GetDateTime(4);
+            var resNo   = reader.IsDBNull(5) ? "" : reader.GetValue(5).ToString() ?? "";
+
+            if (!long.TryParse(empRaw.Trim(), out var emp))
+            {
+                _logger.LogWarning("HcmIppsOverview: could not parse IPPS employee number '{Raw}', skipping", empRaw);
+                continue;
+            }
+            rows.Add((new DeductionRow(emp, refCode, dedType, amount, created, "IPPS"), resNo));
+        }
+
+        _logger.LogInformation("HcmIppsOverview: IPPS returned {Count} active rows for {Code}", rows.Count, deductionCode);
+        return rows;
+    }
+
     public static byte[] BuildExcel(HcmIppsOverviewResult result)
     {
         ExcelPackage.LicenseContext = LicenseContext.NonCommercial;
@@ -193,7 +248,7 @@ public class HcmIppsOverviewService
         Finish(sum);
 
         var det = pkg.Workbook.Worksheets.Add("Still active on IPPS");
-        string[] headers = { "IPPS", "Bank", "DedCode", "IPPS RefCode", "IPPS Amount",
+        string[] headers = { "IPPS", "Bank", "DedCode", "Reservation No", "IPPS RefCode", "IPPS Amount",
             "HCM Amount", "Difference (IPPS - HCM)", "HCM rows", "IPPS DateCreated" };
         WriteHeader(det, headers);
         for (int i = 0; i < result.Rows.Count; i++)
@@ -204,14 +259,15 @@ public class HcmIppsOverviewService
             det.Cells[r, 1].Style.Numberformat.Format = "0";
             det.Cells[r, 2].Value = x.LenderName;
             det.Cells[r, 3].Value = x.DeductionCode;
-            det.Cells[r, 4].Value = x.IppsReferenceCode;
-            det.Cells[r, 5].Value = x.IppsAmount;
-            det.Cells[r, 6].Value = x.HcmAmount;
-            det.Cells[r, 7].Value = x.Difference;
-            for (int c = 5; c <= 7; c++) det.Cells[r, c].Style.Numberformat.Format = "#,##0.00";
-            det.Cells[r, 8].Value = x.HcmRowCount;
-            det.Cells[r, 9].Value = x.IppsDateCreated;
-            det.Cells[r, 9].Style.Numberformat.Format = "dd-mmm-yyyy";
+            det.Cells[r, 4].Value = x.IppsReservationNumber;
+            det.Cells[r, 5].Value = x.IppsReferenceCode;
+            det.Cells[r, 6].Value = x.IppsAmount;
+            det.Cells[r, 7].Value = x.HcmAmount;
+            det.Cells[r, 8].Value = x.Difference;
+            for (int c = 6; c <= 8; c++) det.Cells[r, c].Style.Numberformat.Format = "#,##0.00";
+            det.Cells[r, 9].Value = x.HcmRowCount;
+            det.Cells[r, 10].Value = x.IppsDateCreated;
+            det.Cells[r, 10].Style.Numberformat.Format = "dd-mmm-yyyy";
         }
         Finish(det);
 

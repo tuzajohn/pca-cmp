@@ -156,7 +156,7 @@
                 <table class="table table-sm mb-0" style="font-size:12px;">
                     <thead style="background:var(--bs-tertiary-bg);position:sticky;top:0;">
                         <tr>
-                            <th>IPPS</th><th>Bank</th><th>IPPS RefCode</th>
+                            <th>IPPS</th><th>Bank</th><th>Reservation No</th><th>IPPS RefCode</th>
                             <th class="text-end">IPPS amount</th><th class="text-end">HCM amount</th>
                             <th class="text-end">Difference</th><th>IPPS created</th>
                         </tr>
@@ -167,6 +167,7 @@
                         <tr>
                             <td>@r.EmployeeNumber</td>
                             <td>@r.LenderName</td>
+                            <td>@r.IppsReservationNumber</td>
                             <td>@r.IppsReferenceCode</td>
                             <td class="text-end">@r.IppsAmount.ToString("N2")</td>
                             <td class="text-end">
