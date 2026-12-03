@@ -24,7 +24,8 @@
                         <div class="mb-4">
                             <label class="form-label fw-semibold">HCM File (CSV or Excel)</label>
                             <input type="file" class="form-control" id="hcmFile" accept=".csv,.tsv,.txt,.xlsx,.xls" required>
-                            <div class="form-text">Required columns: <code>EMPLOYEE_NO, VOTE_CODE, VOTE_NAME, COSTITEM, COSTITEM_AMT, VENDOR_NAME, VENDOR_AMOUNT</code></div>
+                            <div class="form-text">One row per employee: <code>EMPLOYEE_NO, VOTE_CODE, VOTE_NAME</code>, an <code>AMT_</code> column per cost item (e.g. <code>AMT_Basic_Salary</code>), a column per vendor deduction (e.g. <code>VENDOR_PAYE</code>, <code>Local_Service_Tax</code>) and <code>GROSS_SALARY</code>.</div>
+                            <div class="form-text">The older export with one row per pay item (<code>COSTITEM, COSTITEM_AMT, VENDOR_NAME, VENDOR_AMOUNT</code>) is still read.</div>
                             <div class="form-text">Upload the CSV exactly as exported — opening and re-saving it in Excel cuts it off at 1,048,576 rows.</div>
                         </div>
                         <div class="mb-4">
@@ -42,8 +43,8 @@
                         <div class="mb-4">
                             <label class="form-label fw-semibold" for="salarySource">SALARY source</label>
                             <select class="form-select" id="salarySource">
-                                <option value="BasicFromFile" selected>Basic salary from the HCM file (COSTITEM)</option>
-                                <option value="GrossFromFile">Gross pay from the HCM file (PAY_GROSS_SALARY)</option>
+                                <option value="BasicFromFile" selected>Basic salary from the HCM file (AMT_Basic_Salary)</option>
+                                <option value="GrossFromFile">Gross pay from the HCM file (GROSS_SALARY)</option>
                                 <option value="GrossFromApi">Gross salary from the HCM API (slow: one call per employee)</option>
                             </select>
                             <div class="form-text">STAT and ALLOW always come from the file. Employees with no figure from the chosen source keep the file's basic salary.</div>

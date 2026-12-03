@@ -23,25 +23,34 @@ public record HcmSheetRow(
     decimal CostItemAmt,
     string  VendorName,
     decimal VendorAmount,
-    decimal GrossPay = 0m);   // PAY_GROSS_SALARY (0 when the column is absent)
+    decimal GrossPay = 0m);   // GROSS_SALARY / PAY_GROSS_SALARY (0 when the column is absent)
 
 // ── Where CRB_HCM takes SALARY from ───────────────────────────────────────────
 
 public enum SalarySource
 {
     BasicFromFile,   // COSTITEM classified BASIC_SALARY (default)
-    GrossFromFile,   // PAY_GROSS_SALARY column
+    GrossFromFile,   // GROSS_SALARY (or older PAY_GROSS_SALARY) column
     GrossFromApi     // HCM API gross_salary (one call per employee)
 }
 
 // ── HCM file read result ──────────────────────────────────────────────────────
 
 public record HcmParseResult(
-    List<HcmSheetRow> Rows,   // only rows whose EMPLOYEE_NO is on the Stanbic list
-    int TotalRows,            // every data row in the file
-    int UnparsedAmounts,      // non-blank amounts on kept rows that weren't numbers (counted as 0)
-    int RaggedRows,           // CSV rows whose column count differs from the header
-    bool HasGrossPay);        // file has a PAY_GROSS_SALARY column
+    List<HcmSheetRow> Rows,        // only Stanbic employees; a one-row-per-employee file is unpivoted
+                                   // into one row per non-zero pay item (plus one row per employee)
+    int TotalRows,                 // every data row in the file
+    int KeptRows,                  // file rows whose EMPLOYEE_NO is on the Stanbic list
+    bool IsWide,                   // one row per employee (AMT_ columns) rather than one row per pay item
+    int UnparsedAmounts,           // non-blank amounts on kept rows that weren't numbers (counted as 0)
+    IReadOnlyCollection<string> UnparsedColumns,   // the columns those amounts were in
+    int RaggedRows,                // CSV rows whose column count differs from the header
+    string? GrossPayColumn,        // GROSS_SALARY / PAY_GROSS_SALARY, or null when the file has neither
+    int RepeatedColumnConflicts,   // kept rows where a repeated pay-item column held two different values
+    IReadOnlyCollection<string> ConflictingColumns)
+{
+    public bool HasGrossPay => GrossPayColumn != null;
+}
 
 // ── Result returned when unknowns need classification ─────────────────────────
 
@@ -126,14 +135,20 @@ public class HcmReportService
         Step($"Stage 1 — Reading HCM file and cross-referencing against {stanbicIpps.Count} Stanbic IPPS numbers…");
         var hcm     = ParseHcmFile(hcmFile, stanbicSet);
         var matched = hcm.Rows;
-        Step($"Stage 1 — Read {hcm.TotalRows} HCM rows, {matched.Count} belong to Stanbic employees");
+        Step($"Stage 1 — Read {hcm.TotalRows} HCM rows " +
+             $"({(hcm.IsWide ? "one row per employee" : "one row per pay item")}), " +
+             $"{hcm.KeptRows} belong to Stanbic employees");
         if (hcm.RaggedRows > 0)
             Step($"Stage 1 — Warning: {hcm.RaggedRows} HCM rows had a different number of columns from the header — check the file for stray quotes or delimiters");
         if (hcm.UnparsedAmounts > 0)
-            Step($"Stage 1 — Warning: {hcm.UnparsedAmounts} amount values (COSTITEM_AMT/VENDOR_AMOUNT/PAY_GROSS_SALARY) on Stanbic rows were not numbers and were counted as 0");
+            Step($"Stage 1 — Warning: {hcm.UnparsedAmounts} amount values on Stanbic rows were not numbers and were counted as 0 " +
+                 $"(columns: {string.Join(", ", hcm.UnparsedColumns)})");
+        if (hcm.RepeatedColumnConflicts > 0)
+            Step($"Stage 1 — Warning: {hcm.RepeatedColumnConflicts} Stanbic rows have different values in a repeated column " +
+                 $"({string.Join(", ", hcm.ConflictingColumns)}); the first non-zero value was used");
         if (salarySource == SalarySource.GrossFromFile && !hcm.HasGrossPay)
             throw new InvalidOperationException(
-                "Gross pay was chosen as the SALARY source, but the HCM file has no PAY_GROSS_SALARY column.");
+                "Gross pay was chosen as the SALARY source, but the HCM file has no GROSS_SALARY or PAY_GROSS_SALARY column.");
 
         var matchedIpps   = new HashSet<string>(matched.Select(r => NormalizeIpps(r.EmployeeNo)), StringComparer.OrdinalIgnoreCase);
         var unmatched     = stanbicIpps
@@ -174,10 +189,10 @@ public class HcmReportService
         {
             var (gross, conflicting) = ComputeGrossPay(empRows);
             grossSalaryMap = gross;
-            Step($"Stage 3 — Using PAY_GROSS_SALARY for {gross.Count} of {empRows.Count} employees; " +
+            Step($"Stage 3 — Using {hcm.GrossPayColumn} for {gross.Count} of {empRows.Count} employees; " +
                  $"{empRows.Count - gross.Count} have none and keep the HCM file's basic salary");
             if (conflicting > 0)
-                Step($"Stage 3 — Warning: {conflicting} employees have more than one different PAY_GROSS_SALARY in the file; the first non-zero value was used");
+                Step($"Stage 3 — Warning: {conflicting} employees have more than one different {hcm.GrossPayColumn} in the file; the first non-zero value was used");
         }
         else if (salarySource == SalarySource.GrossFromApi)
         {
@@ -364,8 +379,8 @@ public class HcmReportService
         return result;
     }
 
-    // Gross-pay SALARY source: first non-zero PAY_GROSS_SALARY per employee in file
-    // order (the column repeats on each of an employee's rows), keyed by normalized
+    // Gross-pay SALARY source: first non-zero GROSS_SALARY / PAY_GROSS_SALARY per
+    // employee in file order (an employee can have several rows), keyed by normalized
     // IPPS. Also counts employees whose rows disagree on the value.
     private static (Dictionary<string, decimal> Gross, int Conflicting) ComputeGrossPay(
         Dictionary<string, List<HcmSheetRow>> empRows)
@@ -616,15 +631,37 @@ public class HcmReportService
     }
 
     // ── HCM source parser ─────────────────────────────────────────────────────
-    // The HCM export outgrew Excel's 1,048,576-row limit and now arrives as a
-    // CSV/TSV; .xlsx is still accepted. Only rows for Stanbic employees are kept,
-    // so a multi-million-row file is streamed rather than held in memory.
+    // Two layouts are read, told apart by the header:
+    //  - one row per employee (the current export): bio columns, one AMT_<item>
+    //    column per cost item, one <vendor> or VENDOR_<vendor> column per vendor
+    //    deduction, then GROSS_SALARY / NET_SALARY / Deductions totals. Each row is
+    //    unpivoted into the same rows the older layout gives, so mappings and the
+    //    salary/stat/allow rules apply unchanged.
+    //  - one row per pay item (the older export): COSTITEM/COSTITEM_AMT and
+    //    VENDOR_NAME/VENDOR_AMOUNT on each row, PAY_GROSS_SALARY repeated.
+    // CSV/TSV or .xlsx. Only rows for Stanbic employees are kept, so a large file
+    // is streamed rather than held in memory.
 
     // EMPLOYEE_NAME is read when present but optional: names never reach the output.
-    private static readonly string[] RequiredHcmColumns =
+    private static readonly string[] RequiredLongColumns =
     {
         "EMPLOYEE_NO", "VOTE_CODE", "VOTE_NAME",
         "COSTITEM", "COSTITEM_AMT", "VENDOR_NAME", "VENDOR_AMOUNT"
+    };
+
+    private static readonly string[] RequiredWideColumns = { "EMPLOYEE_NO", "VOTE_CODE", "VOTE_NAME" };
+
+    // Columns of the one-row-per-employee file that are not pay items. Every other
+    // column is one: AMT_<name> a COSTITEM, anything else a VENDOR_NAME. A numeric
+    // column added to the export later shows up for classification (as IGNORE).
+    private static readonly HashSet<string> WideNonItemColumns = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "EMPLOYEE_NO", "EMPLOYEE_NAME", "EMP_CALLING_NAME", "EMP_SURNAME", "EMP_OTHER_NAMES",
+        "NATIONALID", "SUPPLIER_NO", "GENDER", "DATE_OF_BIRTH", "FIRST_APPMNT_DATE",
+        "CURRNT_APPOINTMNT_DATE", "EMPLOYEE_TITLE", "SCALE_GRP_SUBGRP", "STEP_NO",
+        "VOTE_CODE", "VOTE_NAME", "SITE_ID", "PAYPERIOD", "F_YEAR", "EMPLOYEE_CATEGORY",
+        "TRANSFER_STATUS", "TRANSFER_STATUS_DESCRIPTION",
+        "GROSS_SALARY", "PAY_GROSS_SALARY", "NET_SALARY", "DEDUCTIONS"
     };
 
     public static HcmParseResult ParseHcmFile(IFormFile file, IReadOnlySet<string> keepIpps)
@@ -648,20 +685,19 @@ public class HcmReportService
 
         if (!parser.Read()) throw new InvalidOperationException("The HCM file is empty.");
         var headerCount = parser.Count;
-        var colIndex    = BuildHcmColumnIndex(
+        var layout      = BuildHcmLayout(
             Enumerable.Range(0, headerCount).Select(i => parser[i]), firstIndex: 0);
 
-        Func<string, string> get = name =>
-            colIndex.TryGetValue(name, out var idx) && idx < parser.Count ? parser[idx].Trim() : string.Empty;
+        Func<int, string> get = idx => idx < parser.Count ? parser[idx].Trim() : string.Empty;
 
-        var collector = new HcmRowCollector(keepIpps);
+        var collector = new HcmRowCollector(layout, keepIpps);
         int ragged    = 0;
         while (parser.Read())
         {
             if (parser.Count != headerCount) ragged++;
-            collector.Add(get("EMPLOYEE_NO"), get, get);
+            collector.Add(get(layout.Columns["EMPLOYEE_NO"]), get, get);
         }
-        return collector.ToResult(colIndex.ContainsKey("PAY_GROSS_SALARY"), ragged);
+        return collector.ToResult(ragged);
     }
 
     // Decide from the header line alone: data rows can carry commas (names,
@@ -683,83 +719,184 @@ public class HcmReportService
         var ws = pkg.Workbook.Worksheets.FirstOrDefault();
         if (ws?.Dimension == null) throw new InvalidOperationException("The HCM file is empty.");
 
-        var colIndex = BuildHcmColumnIndex(
-            Enumerable.Range(1, ws.Dimension.Columns).Select(c => ws.Cells[1, c].Text), firstIndex: 1);
+        var layout = BuildHcmLayout(
+            Enumerable.Range(1, ws.Dimension.End.Column).Select(c => ws.Cells[1, c].Text), firstIndex: 1);
+        var empCol = layout.Columns["EMPLOYEE_NO"];
 
-        var collector = new HcmRowCollector(keepIpps);
-        for (int r = 2; r <= ws.Dimension.Rows; r++)
+        var collector = new HcmRowCollector(layout, keepIpps);
+        for (int r = 2; r <= ws.Dimension.End.Row; r++)
         {
-            string Get(string name) => colIndex.TryGetValue(name, out var idx)
-                ? ws.Cells[r, idx].Text?.Trim() ?? string.Empty : string.Empty;
-            string GetAmt(string name) => colIndex.TryGetValue(name, out var idx)
-                ? Convert.ToString(ws.Cells[r, idx].Value, CultureInfo.InvariantCulture) ?? string.Empty : string.Empty;
+            var row = r;
+            string Get(int idx)    => ws.Cells[row, idx].Text?.Trim() ?? string.Empty;
+            string GetAmt(int idx) => Convert.ToString(ws.Cells[row, idx].Value, CultureInfo.InvariantCulture) ?? string.Empty;
 
             // Read EMPLOYEE_NO (= IPPS) via .Value to avoid scientific notation / thousand separators
-            var cell       = ws.Cells[r, colIndex["EMPLOYEE_NO"]];
+            var cell       = ws.Cells[r, empCol];
             var employeeNo = cell.Value is double d
                 ? ((long)Math.Round(d)).ToString()
                 : cell.Text?.Trim() ?? string.Empty;
 
             collector.Add(employeeNo, Get, GetAmt);
         }
-        return collector.ToResult(colIndex.ContainsKey("PAY_GROSS_SALARY"));
+        return collector.ToResult();
     }
 
-    // Header name → column position. A missing column throws: before, a missing
-    // EMPLOYEE_NO skipped every row and sent all Stanbic numbers to Module 2 silently.
-    private static Dictionary<string, int> BuildHcmColumnIndex(IEnumerable<string?> headers, int firstIndex)
+    // One pay item of the one-row-per-employee file. Usually one column, but a
+    // column can repeat (AMT_Basic_Salary does), so it can have several.
+    private sealed record HcmItemColumn(string RawValue, string SourceColumn, string Header, int[] Indexes);
+
+    private sealed record HcmLayout(
+        Dictionary<string, int> Columns,   // upper-cased header → position of its first occurrence
+        List<HcmItemColumn>?    Items,     // null for the one-row-per-pay-item layout
+        string?                 GrossPayColumn);
+
+    // A missing column throws: before, a missing EMPLOYEE_NO skipped every row
+    // and sent all Stanbic numbers to Module 2 silently.
+    private static HcmLayout BuildHcmLayout(IEnumerable<string?> headers, int firstIndex)
     {
-        var colIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var columns = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var all     = new List<(int Index, string Header)>();
         var c = firstIndex;
         foreach (var h in headers)
         {
-            var header = h?.Trim().ToUpperInvariant();
-            if (!string.IsNullOrEmpty(header))
-                colIndex[header] = c;
+            var header = h?.Trim() ?? string.Empty;
+            if (header.Length > 0)
+            {
+                columns.TryAdd(header.ToUpperInvariant(), c);
+                all.Add((c, header));
+            }
             c++;
         }
 
-        var missing = RequiredHcmColumns.Where(name => !colIndex.ContainsKey(name)).ToList();
+        if (columns.ContainsKey("COSTITEM"))
+        {
+            ThrowIfMissing(columns, RequiredLongColumns);
+            return new HcmLayout(columns, null,
+                columns.ContainsKey("PAY_GROSS_SALARY") ? "PAY_GROSS_SALARY" : null);
+        }
+
+        ThrowIfMissing(columns, RequiredWideColumns);
+        var items = all
+            .Where(col => !WideNonItemColumns.Contains(col.Header))
+            .Select(col => (col.Index, col.Header, Item: ItemFromHeader(col.Header)))
+            .Where(col => col.Item.RawValue.Length > 0)
+            .GroupBy(col => (col.Item.SourceColumn, RawValue: col.Item.RawValue.ToUpperInvariant()))
+            .Select(g => new HcmItemColumn(
+                g.First().Item.RawValue, g.Key.SourceColumn, g.First().Header,
+                g.Select(col => col.Index).ToArray()))
+            .ToList();
+        if (!items.Any(i => i.SourceColumn == HcmMapping.SourceColumns.CostItem))
+            throw new InvalidOperationException(
+                "The HCM file has neither a COSTITEM column (one row per pay item) nor any AMT_ columns " +
+                "(one row per employee), so no pay items can be read from it.");
+
+        var gross = columns.ContainsKey("GROSS_SALARY")     ? "GROSS_SALARY"
+                  : columns.ContainsKey("PAY_GROSS_SALARY") ? "PAY_GROSS_SALARY" : null;
+        return new HcmLayout(columns, items, gross);
+    }
+
+    private static void ThrowIfMissing(Dictionary<string, int> columns, string[] required)
+    {
+        var missing = required.Where(name => !columns.ContainsKey(name)).ToList();
         if (missing.Count > 0)
             throw new InvalidOperationException(
                 $"The HCM file is missing required column(s): {string.Join(", ", missing)}.");
-        return colIndex;
+    }
+
+    // AMT_Basic_Salary → COSTITEM "Basic Salary"; VENDOR_PAYE → VENDOR_NAME "PAYE";
+    // Local_Service_Tax → VENDOR_NAME "Local Service Tax". Underscores become spaces
+    // so names written the way the older export wrote them find their saved mappings.
+    private static (string RawValue, string SourceColumn) ItemFromHeader(string header)
+    {
+        var isCostItem = header.StartsWith("AMT_", StringComparison.OrdinalIgnoreCase);
+        var name = isCostItem ? header[4..]
+                 : header.StartsWith("VENDOR_", StringComparison.OrdinalIgnoreCase) ? header[7..]
+                 : header;
+        return (HcmMappingService.Normalize(name.Replace('_', ' ')),
+                isCostItem ? HcmMapping.SourceColumns.CostItem : HcmMapping.SourceColumns.VendorName);
     }
 
     // Shared by both readers: counts every data row, builds only the Stanbic ones.
-    private sealed class HcmRowCollector(IReadOnlySet<string> keepIpps)
+    private sealed class HcmRowCollector(HcmLayout layout, IReadOnlySet<string> keepIpps)
     {
         private readonly List<HcmSheetRow> _rows = new();
-        private int _totalRows, _unparsedAmounts;
+        private readonly SortedSet<string> _unparsedColumns    = new(StringComparer.OrdinalIgnoreCase);
+        private readonly SortedSet<string> _conflictingColumns = new(StringComparer.OrdinalIgnoreCase);
+        private int _totalRows, _keptRows, _unparsedAmounts, _conflicts;
 
-        public void Add(string employeeNo, Func<string, string> text, Func<string, string> amount)
+        // text/amount read the value at a column position
+        public void Add(string employeeNo, Func<int, string> text, Func<int, string> amount)
         {
             if (string.IsNullOrWhiteSpace(employeeNo)) return;
             _totalRows++;
             if (!keepIpps.Contains(NormalizeIpps(employeeNo))) return;
+            _keptRows++;
 
-            _rows.Add(new HcmSheetRow(
-                EmployeeNo:   employeeNo,
-                EmployeeName: text("EMPLOYEE_NAME"),
-                VoteCode:     text("VOTE_CODE"),
-                VoteName:     text("VOTE_NAME"),
-                CostItem:     HcmMappingService.Normalize(text("COSTITEM")),
-                CostItemAmt:  ParseAmount(amount("COSTITEM_AMT")),
-                VendorName:   HcmMappingService.Normalize(text("VENDOR_NAME")),
-                VendorAmount: ParseAmount(amount("VENDOR_AMOUNT")),
-                GrossPay:     ParseAmount(amount("PAY_GROSS_SALARY"))));
+            string Text(string name)      => layout.Columns.TryGetValue(name, out var i) ? text(i) : string.Empty;
+            decimal Amount(string name)   => layout.Columns.TryGetValue(name, out var i) ? ParseAmount(amount(i), name) : 0m;
+            var grossPay = layout.GrossPayColumn != null ? Amount(layout.GrossPayColumn) : 0m;
+
+            if (layout.Items == null)
+            {
+                _rows.Add(new HcmSheetRow(
+                    EmployeeNo:   employeeNo,
+                    EmployeeName: Text("EMPLOYEE_NAME"),
+                    VoteCode:     Text("VOTE_CODE"),
+                    VoteName:     Text("VOTE_NAME"),
+                    CostItem:     HcmMappingService.Normalize(Text("COSTITEM")),
+                    CostItemAmt:  Amount("COSTITEM_AMT"),
+                    VendorName:   HcmMappingService.Normalize(Text("VENDOR_NAME")),
+                    VendorAmount: Amount("VENDOR_AMOUNT"),
+                    GrossPay:     grossPay));
+                return;
+            }
+
+            // One row per employee: a row without pay items keeps the employee (and their
+            // vote and gross pay) in the HCM output, as the older layout always did; then
+            // one row per non-zero item. Blank or zero items are left out, as the older
+            // layout had no row for an item an employee is not paid or charged.
+            var empName  = Text("EMPLOYEE_NAME");
+            var voteCode = Text("VOTE_CODE");
+            var voteName = Text("VOTE_NAME");
+            _rows.Add(new HcmSheetRow(employeeNo, empName, voteCode, voteName,
+                string.Empty, 0m, string.Empty, 0m, grossPay));
+
+            bool conflict = false;
+            foreach (var item in layout.Items)
+            {
+                var value = 0m;
+                foreach (var idx in item.Indexes)
+                {
+                    var v = ParseAmount(amount(idx), item.Header);
+                    if (v == 0m) continue;
+                    if (value == 0m) value = v;
+                    else if (v != value) { conflict = true; _conflictingColumns.Add(item.Header); }
+                }
+                if (value == 0m) continue;
+
+                var isCostItem = item.SourceColumn == HcmMapping.SourceColumns.CostItem;
+                _rows.Add(new HcmSheetRow(employeeNo, empName, voteCode, voteName,
+                    CostItem:     isCostItem ? item.RawValue : string.Empty,
+                    CostItemAmt:  isCostItem ? value : 0m,
+                    VendorName:   isCostItem ? string.Empty : item.RawValue,
+                    VendorAmount: isCostItem ? 0m : value));
+            }
+            if (conflict) _conflicts++;
         }
 
-        private decimal ParseAmount(string raw)
+        private decimal ParseAmount(string raw, string column)
         {
             if (string.IsNullOrWhiteSpace(raw)) return 0m;
             if (decimal.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out var v)) return v;
             _unparsedAmounts++;
+            _unparsedColumns.Add(column);
             return 0m;
         }
 
-        public HcmParseResult ToResult(bool hasGrossPay, int raggedRows = 0)
-            => new(_rows, _totalRows, _unparsedAmounts, raggedRows, hasGrossPay);
+        public HcmParseResult ToResult(int raggedRows = 0)
+            => new(_rows, _totalRows, _keptRows, layout.Items != null,
+                   _unparsedAmounts, _unparsedColumns, raggedRows,
+                   layout.GrossPayColumn, _conflicts, _conflictingColumns);
     }
 
     // ── Shared helpers ────────────────────────────────────────────────────────
